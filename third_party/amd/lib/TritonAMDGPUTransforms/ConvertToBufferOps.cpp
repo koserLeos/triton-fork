@@ -146,6 +146,12 @@ bool canUseBufferOps(Value ptr,
   auto maybeSplatOp = addPtrOp.getPtr().getDefiningOp<triton::SplatOp>();
   if (!maybeSplatOp)
     return false;
+  // Buffer ops require a global-memory base pointer to form a buffer resource.
+  // Non-global bases (e.g. addrspace(4) constants) stay as loads/stores,
+  // enabling scalar s_load selection.
+  auto baseTy = dyn_cast<triton::PointerType>(maybeSplatOp.getSrc().getType());
+  if (!baseTy || baseTy.getAddressSpace() != 1)
+    return false;
   LDBG("Pattern matched");
 
   // 2. Check offset bit width. Buffer ops support i32 offsets natively;

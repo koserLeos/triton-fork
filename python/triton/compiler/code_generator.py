@@ -1735,6 +1735,16 @@ def ast_to_ttir(fn, src, context, options, codegen_fns, module_map, module=None)
     for path, value in src.constants.items():
         apply_constexpr_types(arg_types, list(path)[::-1], value)
 
+    # On HIP, place a `tl.const` pointer argument in the AMDGPU constant address
+    # space (4) so uniform loads through it select scalar s_load. addptr/splat/
+    # broadcast preserve the address space, so the whole load chain becomes
+    # addrspace(4). Gated to HIP via options.backend_name to work with JIT and AOT.
+    if getattr(options, "backend_name", None) == "hip":
+        arg_types = [
+            language.pointer_type(t.element_ty, address_space=4, const=True)
+            if isinstance(t, language.pointer_type) and t.const and t.address_space != 4 else t for t in arg_types
+        ]
+
     prototype = ASTFunction([], arg_types, src.attrs)
     # query function representation
     from collections import namedtuple
