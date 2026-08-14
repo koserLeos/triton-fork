@@ -1,6 +1,9 @@
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Matchers.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/Interfaces/CallInterfaces.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -12,6 +15,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/DenseSet.h"
 
 namespace mlir {
 namespace triton {
@@ -242,6 +246,28 @@ FailureOr<Value> createBufferStateMask(ImplicitLocOpBuilder &b,
     result = arith::OrIOp::create(b, result, candidate);
   }
   return result;
+}
+
+FailureOr<Value> createStaticBufferStateMask(
+    ImplicitLocOpBuilder &b, AuxDataMap &auxData,
+    const MemEffectsOpInfo::Effects::StaticSharedBuffer &buffer,
+    Operation *op) {
+  int index = static_cast<int>(MemType::SHARED_MEM);
+  const auto &regions = auxData.bufferRegions[index];
+  BufferRegion region = buffer.getRegion(ttg::lookupNumCTAs(op));
+  auto it = llvm::lower_bound(regions, region);
+  if (it == regions.end() || !(*it == region)) {
+    op->emitError("static shared-memory region is absent from the ConSan "
+                  "registry");
+    return failure();
+  }
+  unsigned id = std::distance(regions.begin(), it);
+  const BufferStatePlan &plan = auxData.bufferStatePlans[index];
+  auto writeVisibilityType =
+      cast<RankedTensorType>(auxData.writeVisibility[index].at(op).type);
+  RankedTensorType maskType =
+      tti::getSlicedTensorType(writeVisibilityType, {1}, b.getI1Type());
+  return createStateMaskConstant(b, maskType, plan.regionMasks[id]);
 }
 
 Value allCTAsMask(ImplicitLocOpBuilder &b) {
@@ -619,6 +645,31 @@ Value getLocalLoadStoreRecipientCTAs(ImplicitLocOpBuilder &b,
       b, getLocalLoadStoreConversion(memDescTy, regTy));
 }
 
+Value getScratchReadCTAs(ImplicitLocOpBuilder &b, Operation *op,
+                         Value ownerCTAs) {
+  if (auto convert = dyn_cast<ttg::ConvertLayoutOp>(op)) {
+    LinearLayout srcLayout = ttg::toLinearLayout(convert.getSrc().getType());
+    LinearLayout dstLayout = ttg::toLinearLayout(convert.getType());
+    Value loadCTAs = getLocalMemoryRecipientCTAs(
+        b, invertAndComposeBlockLocal(srcLayout, dstLayout));
+    return arith::OrIOp::create(b, ownerCTAs, loadCTAs);
+  }
+
+  if (auto reduce = dyn_cast<tt::ReduceOp>(op)) {
+    LinearLayout srcLayout = ttg::toLinearLayout(reduce.getInputTypes()[0]);
+    auto block = StringAttr::get(op->getContext(), "block");
+    auto axis = *(srcLayout.getOutDimNames().begin() + reduce.getAxis());
+    uint16_t groupMask = getInputBasisMask(srcLayout, block, {axis});
+    if (!groupMask)
+      return ownerCTAs;
+    if (groupMask == ttg::lookupNumCTAs(op) - 1)
+      return allCTAsMask(b);
+    return getRecipientCTAsForBroadcastMasks(b, {groupMask});
+  }
+
+  return ownerCTAs;
+}
+
 Value getMemEffectCTAs(ImplicitLocOpBuilder &b, Operation *op) {
   if (auto load = dyn_cast<ttg::LocalLoadOp>(op)) {
     return getLocalLoadStoreRecipientCTAs(b, load.getSrc().getType(),
@@ -740,12 +791,27 @@ public:
       : module(module), hooks(hooks) {}
 
   LogicalResult run() {
-    tti::FunctionBuilder funcBuilder(module, auxData);
-    if (failed(auxData.populateAndPassToWarpSpecialize(module, funcBuilder,
-                                                       hooks)))
+    SmallVector<tt::FuncOp> publicFuncs =
+        llvm::to_vector(llvm::make_filter_range(
+            module.getOps<tt::FuncOp>(),
+            [](tt::FuncOp func) { return func.isPublic(); }));
+    if (publicFuncs.size() != 1) {
+      module.emitError(
+          "ConSan requires exactly one public entrypoint function; "
+          "found ")
+          << publicFuncs.size();
+      return failure();
+    }
+    entryPoint = publicFuncs.front();
+    SmallVector<tt::FuncOp> reachableFunctions;
+    if (failed(collectReachableFunctions(reachableFunctions)) ||
+        failed(validateNonEntryFunctions(reachableFunctions)))
       return failure();
 
-    tt::FuncOp entryPoint = tti::getEntryPoint(module);
+    tti::FunctionBuilder funcBuilder(module, auxData);
+    if (failed(auxData.populateAndPassToWarpSpecialize(module, entryPoint,
+                                                       funcBuilder, hooks)))
+      return failure();
 
     ImplicitLocOpBuilder b(entryPoint.getLoc(), entryPoint);
     b.setInsertionPointToStart(&entryPoint.getBody().front());
@@ -756,12 +822,150 @@ public:
   }
 
 private:
+  LogicalResult
+  collectReachableFunctions(SmallVectorImpl<tt::FuncOp> &reachableFunctions) {
+    if (entryPoint.isExternal()) {
+      entryPoint.emitError("ConSan entrypoint must have a function body");
+      return failure();
+    }
+
+    SymbolTableCollection symbolTable;
+    DenseSet<Operation *> visited;
+    SmallVector<tt::FuncOp> worklist{entryPoint};
+    visited.insert(entryPoint.getOperation());
+
+    while (!worklist.empty()) {
+      tt::FuncOp func = worklist.pop_back_val();
+      reachableFunctions.push_back(func);
+      WalkResult result = func.walk([&](CallOpInterface call) -> WalkResult {
+        Operation *resolved = call.resolveCallableInTable(&symbolTable);
+        tt::FuncOp callee = dyn_cast_or_null<tt::FuncOp>(resolved);
+        if (!callee || callee.isExternal()) {
+          call->emitError("ConSan cannot summarize an unresolved or external "
+                          "callee in function @")
+              << func.getName();
+          return WalkResult::interrupt();
+        }
+        if (visited.insert(callee.getOperation()).second)
+          worklist.push_back(callee);
+        return WalkResult::advance();
+      });
+      if (result.wasInterrupted())
+        return failure();
+    }
+    return success();
+  }
+
+  bool isCTALocalScratch(Operation *op) const {
+    if (!op->hasAttr("allocation.size") || ttg::lookupNumCTAs(op) == 1)
+      return true;
+
+    if (auto convert = dyn_cast<ttg::ConvertLayoutOp>(op)) {
+      RankedTensorType srcType = convert.getSrc().getType();
+      RankedTensorType dstType = convert.getType();
+      if (!srcType.getEncoding() || !dstType.getEncoding())
+        return false;
+      StringAttr block = StringAttr::get(op->getContext(), "block");
+      return invertAndComposeBlockLocal(ttg::toLinearLayout(srcType),
+                                        ttg::toLinearLayout(dstType))
+          .isIdentityOnOutDim(block);
+    }
+
+    if (auto reduce = dyn_cast<tt::ReduceOp>(op)) {
+      SmallVector<RankedTensorType> inputs = reduce.getInputTypes();
+      if (inputs.empty() || !inputs.front().getEncoding())
+        return false;
+      SmallVector<unsigned> splits =
+          ttg::getCTASplitNum(inputs.front().getEncoding());
+      unsigned axis = reduce.getAxis();
+      return axis < splits.size() && splits[axis] == 1;
+    }
+
+    return true;
+  }
+
+  // Non-entry bodies are not instrumented. Their compiler-owned shared memory
+  // is covered by the virtual frame on each call, but SSA-visible memory and
+  // sanitizer state transitions cannot be represented by that summary.
+  LogicalResult
+  validateNonEntryFunctions(ArrayRef<tt::FuncOp> reachableFunctions) {
+    AuxDataMap emptyAuxData;
+    for (tt::FuncOp func : reachableFunctions) {
+      if (func == entryPoint)
+        continue;
+      WalkResult result = func.walk([&](Operation *op) -> WalkResult {
+        if (op == func.getOperation())
+          return WalkResult::advance();
+        if (op->hasAttr("allocation.size") &&
+            failed(getConSanMemEffectsOpInfo(hooks, op)))
+          return WalkResult::interrupt();
+        if (isa<CallOpInterface>(op))
+          return WalkResult::advance();
+
+        bool hasUnsupportedAllocation =
+            isa<ttg::LocalAllocOp, ttng::TMEMAllocOp>(op);
+        bool hasOpaqueEffects =
+            !isa<ttg::BarrierOp>(op) && hasUnknownEffects(op);
+        bool hasUnsupportedResource = false;
+        if (auto memoryEffects = dyn_cast<MemoryEffectOpInterface>(op)) {
+          SmallVector<MemoryEffects::EffectInstance> effects;
+          memoryEffects.getEffects(effects);
+          hasUnsupportedResource = llvm::any_of(
+              effects, [op](const MemoryEffects::EffectInstance &effect) {
+                if (effect.getResource() == tt::GlobalMemory::get())
+                  return false;
+                // Volatile global loads publish a synthetic default-resource
+                // write only to prevent compiler reordering.
+                auto load = dyn_cast<tt::LoadOp>(op);
+                return !(load && load.getIsVolatile() &&
+                         isa<MemoryEffects::Write>(effect.getEffect()) &&
+                         effect.getResource() ==
+                             SideEffects::DefaultResource::get());
+              });
+        }
+
+        auto info = hooks.getMemEffectsOpInfo(op);
+        bool hasMemoryState =
+            info && (!info->operandEffects.empty() || !info->barriers.empty() ||
+                     info->implicitCommit);
+        bool hasBarrierState = hooks.getBarrierInitInfo(op) ||
+                               hooks.getBarrierWaitInfo(op) ||
+                               hooks.getBarrierInvalidateInfo(op) ||
+                               isa<ttg::MBarrierOpInterface>(op);
+        bool hasAsyncState =
+            hooks.getAsyncProxyFenceInfo(op) ||
+            hooks.getWaitOpInfo(op, emptyAuxData) ||
+            op->hasTrait<OpTrait::MemWaitOpTrait>() ||
+            isa<ttg::AsyncCommitGroupOp, ttng::WarpGroupDotWaitOp,
+                ttg::AsyncWaitOp>(op);
+        bool hasControlState =
+            isa<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp,
+                ttng::ClusterBarrierOp>(op) ||
+            hooks.hasUnsummarizableCalleeState(op);
+        if (!hasUnsupportedAllocation && !hasOpaqueEffects &&
+            !hasUnsupportedResource && !hasMemoryState && !hasBarrierState &&
+            !hasAsyncState && !hasControlState && isCTALocalScratch(op))
+          return WalkResult::advance();
+
+        op->emitError("ConSan cannot summarize ")
+            << op->getName() << " in non-entry function @" << func.getName()
+            << "; inline the function before ConSan or keep its body limited "
+               "to register/global-memory operations and compiler-owned "
+               "shared scratch";
+        return WalkResult::interrupt();
+      });
+      if (result.wasInterrupted())
+        return failure();
+    }
+    return success();
+  }
+
   void initializeAllocations() {
     if (!shouldInitializeAllocations())
       return;
 
     SmallVector<Operation *> allocationsToInitialize;
-    module.walk([&](Operation *op) {
+    entryPoint.walk([&](Operation *op) {
       if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op)) {
         if (!alloc.getSrc())
           allocationsToInitialize.push_back(op);
@@ -790,7 +994,7 @@ private:
   LogicalResult instrumentMemoryOperations(ImplicitLocOpBuilder &b,
                                            tti::FunctionBuilder &funcBuilder) {
     SmallVector<ttng::ClusterBarrierOp> clusterBarriers;
-    WalkResult walkResult = module.walk([&](Operation *op) -> WalkResult {
+    WalkResult walkResult = entryPoint.walk([&](Operation *op) -> WalkResult {
       CriticalSectionListener listener;
       b.setListener(&listener);
 
@@ -940,8 +1144,7 @@ private:
           b.setListener(&listener);
         }
       }
-      if (isa<tt::ReturnOp>(op) && !auxData.activeMasks.empty() &&
-          op->getParentOfType<tt::FuncOp>() == tti::getEntryPoint(module)) {
+      if (isa<tt::ReturnOp>(op) && !auxData.activeMasks.empty()) {
         b.setListener(nullptr);
         Value lock = auxData.lock.at(op).value;
         Value trueVal = arith::ConstantIntOp::create(b, 1, 1);
@@ -1013,7 +1216,10 @@ private:
                                      int thread,
                                      tti::FunctionBuilder &funcBuilder) {
     int baseThread = getBaseThread(thread, auxData.threadLayout);
-    std::optional<MemEffectsOpInfo> opInfo = hooks.getMemEffectsOpInfo(op);
+    auto opInfoOr = getConSanMemEffectsOpInfo(hooks, op);
+    if (failed(opInfoOr))
+      return failure();
+    const std::optional<MemEffectsOpInfo> &opInfo = *opInfoOr;
     for (const MemoryAccess &access :
          getMemoryAccesses(op, ttg::SharedKind::Barrier)) {
       if (opInfo && llvm::any_of(opInfo->barriers, [&](const auto &barrier) {
@@ -1040,6 +1246,39 @@ private:
     };
     SmallVector<MaterializedEffect> materializedEffects;
     materializedEffects.reserve(opInfo->operandEffects.size());
+
+    auto addBarrierOwners = [&](MaterializedEffect &materialized,
+                                const llvm::SmallBitVector &bufferMask,
+                                Value ownerCTAs, bool selectBarrierStorage) {
+      if (!selectBarrierStorage ||
+          materialized.memType != MemType::SHARED_MEM ||
+          auxData.barrierBufferMasks.empty())
+        return;
+
+      auto barrierStatesType =
+          cast<RankedTensorType>(auxData.barrierStates.at(op).type);
+      RankedTensorType barrierMaskType =
+          tti::getSlicedTensorType(barrierStatesType, {1}, b.getI1Type());
+      RankedTensorType barrierOwnersType =
+          cast<RankedTensorType>(barrierMaskType.clone(b.getI32Type()));
+      llvm::SmallBitVector overlaps(barrierMaskType.getNumElements());
+      for (auto [index, barrierMask] :
+           llvm::enumerate(auxData.barrierBufferMasks))
+        if (bufferMask.anyCommon(barrierMask))
+          overlaps.set(index);
+      if (overlaps.none())
+        return;
+
+      Value selected = createStateMaskConstant(b, barrierMaskType, overlaps);
+      Value owners = tt::SplatOp::create(b, barrierOwnersType, ownerCTAs);
+      Value zero =
+          tti::createConstIntTensor(b, b.getLoc(), 0, barrierOwnersType);
+      owners = arith::SelectOp::create(b, selected, owners, zero);
+      materialized.barrierCTAs =
+          materialized.barrierCTAs
+              ? arith::OrIOp::create(b, materialized.barrierCTAs, owners)
+              : owners;
+    };
 
     auto materializeBuffer =
         [&](Value buf, Value recipients,
@@ -1068,46 +1307,12 @@ private:
         return failure();
       materialized.bufferMask = *stateMask;
 
-      bool selectBarriers = selectBarrierStorage &&
-                            materialized.memType == MemType::SHARED_MEM &&
-                            !auxData.barrierBufferMasks.empty();
-      RankedTensorType barrierMaskType;
-      RankedTensorType barrierOwnersType;
-      if (selectBarriers) {
-        auto barrierStatesType =
-            cast<RankedTensorType>(auxData.barrierStates.at(op).type);
-        barrierMaskType =
-            tti::getSlicedTensorType(barrierStatesType, {1}, b.getI1Type());
-        barrierOwnersType =
-            cast<RankedTensorType>(barrierMaskType.clone(b.getI32Type()));
-      }
-      auto addBarrierOwners = [&](const llvm::SmallBitVector &bufferMask,
-                                  Value ownerCTAs) {
-        if (!selectBarriers)
-          return;
-        llvm::SmallBitVector overlaps(barrierMaskType.getNumElements());
-        for (auto [index, barrierMask] :
-             llvm::enumerate(auxData.barrierBufferMasks))
-          if (bufferMask.anyCommon(barrierMask))
-            overlaps.set(index);
-        if (overlaps.none())
-          return;
-        Value selected = createStateMaskConstant(b, barrierMaskType, overlaps);
-        Value owners = tt::SplatOp::create(b, barrierOwnersType, ownerCTAs);
-        Value zero =
-            tti::createConstIntTensor(b, b.getLoc(), 0, barrierOwnersType);
-        owners = arith::SelectOp::create(b, selected, owners, zero);
-        materialized.barrierCTAs =
-            materialized.barrierCTAs
-                ? arith::OrIOp::create(b, materialized.barrierCTAs, owners)
-                : owners;
-      };
-
       if (candidates.unknown) {
         materialized.effectCTAs = allCTAsMask(b);
         addBarrierOwners(
+            materialized,
             auxData.bufferStatePlans[(int)materialized.memType].unknownMask,
-            materialized.effectCTAs);
+            materialized.effectCTAs, selectBarrierStorage);
         return materialized;
       }
 
@@ -1121,27 +1326,67 @@ private:
             materialized.effectCTAs
                 ? arith::OrIOp::create(b, materialized.effectCTAs, ownerCTAs)
                 : ownerCTAs;
-        addBarrierOwners(candidate.mask, ownerCTAs);
+        addBarrierOwners(materialized, candidate.mask, ownerCTAs,
+                         selectBarrierStorage);
+      }
+      return materialized;
+    };
+
+    auto materializeStaticBuffer =
+        [&](const MemEffectsOpInfo::Effects::StaticSharedBuffer &buffer,
+            bool selectBarrierStorage) -> FailureOr<MaterializedEffect> {
+      MaterializedEffect materialized;
+      materialized.memType = MemType::SHARED_MEM;
+      FailureOr<Value> stateMask =
+          createStaticBufferStateMask(b, auxData, buffer, op);
+      if (failed(stateMask))
+        return failure();
+      materialized.bufferMask = *stateMask;
+      // Scratch stores target the issuing CTA; cross-CTA consumers read after
+      // intrinsic synchronization.
+      materialized.effectCTAs = currentCTAMask(b);
+
+      if (selectBarrierStorage && !auxData.barrierBufferMasks.empty()) {
+        int index = static_cast<int>(MemType::SHARED_MEM);
+        const auto &regions = auxData.bufferRegions[index];
+        BufferRegion region = buffer.getRegion(ttg::lookupNumCTAs(op));
+        auto it = llvm::lower_bound(regions, region);
+        if (it == regions.end() || !(*it == region)) {
+          op->emitError("static shared-memory region is absent from the ConSan "
+                        "registry");
+          return failure();
+        }
+        unsigned id = std::distance(regions.begin(), it);
+        addBarrierOwners(materialized,
+                         auxData.bufferStatePlans[index].regionMasks[id],
+                         materialized.effectCTAs, selectBarrierStorage);
       }
       return materialized;
     };
 
     for (const auto &effect : opInfo->operandEffects) {
-      Value buf = effect.buf;
-      bool isSharedMemory = isa<ttg::SharedMemorySpaceAttr>(
-          cast<ttg::MemDescType>(buf.getType()).getMemorySpace());
+      const auto *buf = std::get_if<Value>(&effect.buffer);
+      bool isSharedMemory =
+          !buf || isa<ttg::SharedMemorySpaceAttr>(
+                      cast<ttg::MemDescType>(buf->getType()).getMemorySpace());
       bool invalidatesBarriers =
           isSharedMemory && hooks.barrierWritesInvalidate() &&
           effect.rw == RW::Write &&
           effect.sharedKind == ttg::SharedKind::Generic &&
           thread == baseThread &&
           opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier &&
-          llvm::none_of(getMemoryAccesses(op), [&](const auto &access) {
-            return access.value == buf &&
-                   access.sharedKind == effect.sharedKind && access.isRead;
-          });
-      FailureOr<MaterializedEffect> maybeMaterialized = materializeBuffer(
-          buf, defaultEffectCTAs, !isBarrierLifecycle || invalidatesBarriers);
+          (!buf ||
+           llvm::none_of(getMemoryAccesses(op), [&](const auto &access) {
+             return access.value == *buf &&
+                    access.sharedKind == effect.sharedKind && access.isRead;
+           }));
+      bool selectBarrierStorage = !isBarrierLifecycle || invalidatesBarriers;
+      FailureOr<MaterializedEffect> maybeMaterialized =
+          buf ? materializeBuffer(*buf, defaultEffectCTAs, selectBarrierStorage)
+              : materializeStaticBuffer(
+                    std::get<MemEffectsOpInfo::Effects::StaticSharedBuffer>(
+                        effect.buffer),
+                    selectBarrierStorage);
       if (failed(maybeMaterialized))
         return failure();
       MaterializedEffect materialized = *maybeMaterialized;
@@ -1149,11 +1394,12 @@ private:
 
       Value bufferMask = materialized.bufferMask;
       Value effectCTAs = materialized.effectCTAs;
+      Value readCTAs = buf ? effectCTAs : getScratchReadCTAs(b, op, effectCTAs);
       MemType memType = materialized.memType;
       bool invalidatedBarrier = false;
       auto verifyWrite = [&] {
         addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType, thread,
-                       effect.operandName, effectCTAs, opInfo->commitKind);
+                       effect.operandName, readCTAs, opInfo->commitKind);
         addReadChecks(b, funcBuilder, op, bufferMask, pred, memType, thread,
                       effect.operandName, effectCTAs, opInfo->commitKind);
       };
@@ -1177,7 +1423,7 @@ private:
                                                   effectCTAs);
         } else {
           funcBuilder.createSetProxyAccessCall(b, bufferMask, baseThread, pred,
-                                               op, effectCTAs);
+                                               op, readCTAs);
         }
       }
       if (effect.rw == RW::Read) {
@@ -1338,6 +1584,7 @@ private:
   }
 
   ModuleOp module;
+  tt::FuncOp entryPoint;
   AuxDataMap auxData;
   const ConSanTargetHooks &hooks;
 };
