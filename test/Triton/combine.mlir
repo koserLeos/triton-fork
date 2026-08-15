@@ -233,6 +233,18 @@ tt.func @test_combine_select_masked_load_pattern(%ptr: tensor<8x!tt.ptr<f32>>, %
     tt.return %0, %1 : tensor<8xf32>, tensor<8xf32>
 }
 
+// CHECK-LABEL: @test_not_combine_select_volatile_masked_load_pattern
+tt.func @test_not_combine_select_volatile_masked_load_pattern(%ptr: tensor<8x!tt.ptr<f32>>, %cond: i1, %old_other: tensor<8xf32>, %false_value: tensor<8xf32>) -> tensor<8xf32> {
+    // CHECK: %[[MASK:.*]] = tt.splat %{{.*}} : i1 -> tensor<8xi1>
+    // CHECK-NEXT: %[[LOAD:.*]] = tt.load %{{.*}}, %[[MASK]], %{{.*}} {isVolatile = true} : tensor<8x!tt.ptr<f32>>
+    // CHECK-NEXT: %[[SELECT:.*]] = arith.select %{{.*}}, %[[LOAD]], %{{.*}} : tensor<8xf32>
+    // CHECK-NEXT: tt.return %[[SELECT]] : tensor<8xf32>
+    %mask = tt.splat %cond : i1 -> tensor<8xi1>
+    %load = tt.load %ptr, %mask, %old_other {isVolatile = true} : tensor<8x!tt.ptr<f32>>
+    %select = arith.select %cond, %load, %false_value : tensor<8xf32>
+    tt.return %select : tensor<8xf32>
+}
+
 // CHECK-LABEL: @test_combine_select_masked_load_fail_pattern
 tt.func @test_combine_select_masked_load_fail_pattern(%ptr: tensor<8x!tt.ptr<f32>>, %dummy_load: tensor<8xf32>, %dummy_broadcast: tensor<8xi1>, %cond0: i1, %cond1: i1) -> (tensor<8xf32>, tensor<8xf32>, tensor<8xf32>) {
     %false_val = arith.constant dense<0.0> : tensor<8xf32>

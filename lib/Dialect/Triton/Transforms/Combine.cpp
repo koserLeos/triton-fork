@@ -87,6 +87,8 @@ public:
     auto loadOp = trueValue.getDefiningOp<LoadOp>();
     if (!loadOp)
       return failure();
+    if (loadOp.getIsVolatile())
+      return failure();
 
     Value mask = loadOp.getMask();
     if (!mask)
